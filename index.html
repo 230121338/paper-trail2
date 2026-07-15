@@ -1,0 +1,544 @@
+<!--
+  Paper Trail — a browser-based document editor
+  ------------------------------------------------
+  Lets you open a PDF, Word (.docx), or Excel (.xlsx/.csv) file,
+  edit the content right in the page, and export it back out —
+  all in the browser. Nothing gets uploaded to a server.
+
+  Libraries used (loaded from cdnjs):
+    - pdf.js              reads text out of PDF files
+    - jsPDF + html2canvas turns edited content back into a PDF
+    - mammoth.js          converts .docx files to editable HTML
+    - SheetJS (xlsx)      reads/writes Excel and CSV files
+
+  Everything lives in this one file on purpose, so it's easy to
+  drop into GitHub Pages or just open straight from disk.
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Paper Trail — Document Editor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,700&family=Source+Serif+4:ital,wght@0,400;0,600;1,400&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+  :root{
+    --paper:#EEF1EE;
+    --paper-card:#FAFBF9;
+    --ink:#1C2430;
+    --ink-soft:#5B6470;
+    --line:#D6DBD5;
+    --red:#C4441F;
+    --teal:#2E6B62;
+    --gold:#B8862E;
+  }
+  *{box-sizing:border-box;}
+  body{
+    margin:0;
+    background:var(--paper);
+    color:var(--ink);
+    font-family:'Source Serif 4', serif;
+    min-height:100vh;
+  }
+  .app{ display:flex; flex-direction:column; min-height:100vh; }
+  header{
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    padding:18px 32px;
+    border-bottom:1px solid var(--line);
+    flex-wrap:wrap;
+    gap:14px;
+  }
+  .brand{ display:flex; align-items:baseline; gap:10px; }
+  .brand h1{ font-family:'Fraunces', serif; font-weight:700; font-size:24px; margin:0; letter-spacing:-0.01em; }
+  .tabs{ display:flex; gap:6px; }
+  .tab{
+    font-family:'IBM Plex Mono', monospace;
+    font-size:12px;
+    font-weight:600;
+    letter-spacing:0.03em;
+    text-transform:uppercase;
+    background:none;
+    border:1px solid var(--line);
+    border-radius:5px;
+    padding:8px 14px;
+    cursor:pointer;
+    color:var(--ink-soft);
+  }
+  .tab:hover{ border-color:var(--ink-soft); color:var(--ink); }
+  .tab.active{ background:var(--ink); border-color:var(--ink); color:#fff; }
+  .sub{ font-family:'IBM Plex Mono', monospace; font-size:12px; color:var(--ink-soft); }
+
+  main{ flex:1; display:flex; min-height:0; position:relative; }
+  .panel{ display:none; flex:1; min-width:0; }
+  .panel.show{ display:flex; }
+
+  /* ---- upload state ---- */
+  .dropzone{
+    margin:60px auto;
+    width:min(560px, 90%);
+    border:2px dashed var(--line);
+    border-radius:8px;
+    background:var(--paper-card);
+    text-align:center;
+    padding:56px 32px;
+    cursor:pointer;
+    transition:border-color .15s ease, transform .15s ease;
+    align-self:flex-start;
+  }
+  .dropzone:hover{ border-color:var(--red); transform:translateY(-1px); }
+  .dropzone.dragover{ border-color:var(--teal); background:#F1F6F3; }
+  .dropzone .icon{ font-size:34px; margin-bottom:10px; }
+  .dropzone h2{ font-family:'Fraunces', serif; font-size:20px; margin:0 0 6px; }
+  .dropzone p{ font-family:'IBM Plex Mono', monospace; font-size:12px; color:var(--ink-soft); margin:0; }
+  input[type=file]{ display:none; }
+  .drop-wrap{ display:flex; flex:1; align-items:flex-start; justify-content:center; }
+
+  /* ---- sidebar: page stack (pdf) ---- */
+  .pages{ width:170px; flex-shrink:0; border-right:1px solid var(--line); overflow-y:auto; padding:16px 12px; display:none; }
+  .pages.show{ display:block; }
+  .page-thumb{
+    background:var(--paper-card); border:1px solid var(--line); border-radius:4px;
+    padding:10px 10px 8px; margin-bottom:10px; cursor:pointer; transition:box-shadow .15s ease, transform .15s ease;
+  }
+  .page-thumb:hover{ transform:translateX(2px); box-shadow:2px 2px 0 var(--line); }
+  .page-thumb.active{ border-color:var(--red); box-shadow:2px 2px 0 var(--red); }
+  .page-thumb .num{ font-family:'IBM Plex Mono', monospace; font-size:11px; color:var(--ink-soft); }
+  .page-thumb .snippet{ font-size:11px; line-height:1.4; color:var(--ink); margin-top:4px; max-height:38px; overflow:hidden; }
+
+  /* ---- editor column ---- */
+  .editor-wrap{ display:none; flex-direction:column; flex:1; min-width:0; }
+  .editor-wrap.show{ display:flex; }
+  .toolbar{ display:flex; align-items:center; gap:6px; padding:10px 20px; border-bottom:1px solid var(--line); background:var(--paper-card); flex-wrap:wrap; }
+  .key{
+    font-family:'IBM Plex Mono', monospace; font-size:12px; font-weight:500;
+    background:#fff; border:1px solid var(--line); border-bottom:2px solid var(--line);
+    border-radius:4px; padding:6px 10px; cursor:pointer; color:var(--ink);
+    transition:transform .08s ease, border-color .08s ease;
+  }
+  .key:hover{ border-color:var(--ink-soft); }
+  .key:active{ transform:translateY(1px); border-bottom-width:1px; }
+  .key.accent{ color:var(--red); }
+  .toolbar .divider{ width:1px; height:20px; background:var(--line); margin:0 6px; }
+  .toolbar .spacer{ flex:1; }
+  .btn{
+    font-family:'IBM Plex Mono', monospace; font-size:12px; font-weight:600; letter-spacing:0.03em;
+    background:var(--ink); color:#fff; border:none; border-radius:4px; padding:9px 16px; cursor:pointer;
+    transition:background .15s ease;
+  }
+  .btn:hover{ background:var(--red); }
+  .btn.secondary{ background:var(--teal); }
+  .btn.secondary:hover{ background:#234f48; }
+  .new-btn{
+    font-family:'IBM Plex Mono', monospace; font-size:11px; color:var(--ink-soft);
+    background:none; border:1px solid var(--line); border-radius:4px; padding:8px 12px; cursor:pointer;
+  }
+  .new-btn:hover{ border-color:var(--ink-soft); color:var(--ink); }
+
+  .doc-area{ flex:1; overflow-y:auto; padding:36px 0; display:flex; justify-content:center; }
+  .sheet{
+    width:min(700px, 90%); background:var(--paper-card); border:1px solid var(--line);
+    box-shadow:0 2px 0 var(--line); padding:56px 64px; min-height:600px; outline:none; font-size:16px; line-height:1.7;
+  }
+  .sheet:focus{ border-color:#c8cdc6; }
+  .sheet h1, .sheet h2{ font-family:'Fraunces', serif; }
+  .sheet p{ margin:0 0 14px; }
+  .page-marker{
+    font-family:'IBM Plex Mono', monospace; font-size:10px; letter-spacing:0.1em; text-transform:uppercase;
+    color:var(--gold); border-top:1px dashed var(--line); margin:22px 0 18px; padding-top:8px;
+  }
+  .status{ font-family:'IBM Plex Mono', monospace; font-size:11px; color:var(--ink-soft); padding:8px 20px; border-top:1px solid var(--line); background:var(--paper-card); }
+  .status.working{ color:var(--teal); }
+
+  /* ---- excel table ---- */
+  .table-area{ flex:1; overflow:auto; padding:24px; }
+  table.grid{ border-collapse:collapse; font-family:'IBM Plex Mono', monospace; font-size:12.5px; background:var(--paper-card); }
+  table.grid td, table.grid th{ border:1px solid var(--line); padding:6px 10px; min-width:70px; }
+  table.grid th{ background:#E4E8E2; font-weight:600; color:var(--ink-soft); position:sticky; top:0; }
+  table.grid td[contenteditable=true]{ cursor:text; }
+  table.grid td[contenteditable=true]:focus{ outline:2px solid var(--red); outline-offset:-2px; background:#fff; }
+  .grid-actions{ display:flex; gap:8px; padding:0 24px 14px; }
+
+  ::-webkit-scrollbar{ width:10px; height:10px; }
+  ::-webkit-scrollbar-thumb{ background:var(--line); border-radius:5px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand"><h1>Paper Trail</h1></div>
+    <div class="tabs">
+      <button class="tab active" data-tab="pdf">PDF</button>
+      <button class="tab" data-tab="word">Word</button>
+      <button class="tab" data-tab="excel">Excel</button>
+    </div>
+    <div class="sub" id="fileLabel">no document loaded</div>
+  </header>
+
+  <main>
+    <!-- PDF PANEL -->
+    <div class="panel show" id="panel-pdf">
+      <div class="pages" id="pdf-pages"></div>
+      <div class="drop-wrap" id="pdf-dropWrap">
+        <div class="dropzone" id="pdf-dropzone">
+          <div class="icon">📄</div>
+          <h2>Drop a PDF here, or click to choose one</h2>
+          <p>Edit the text, then export back to PDF</p>
+        </div>
+        <input type="file" id="pdf-fileInput" accept="application/pdf">
+      </div>
+      <div class="editor-wrap" id="pdf-editorWrap">
+        <div class="toolbar">
+          <button class="key" data-cmd="bold"><b>B</b></button>
+          <button class="key" data-cmd="italic"><i>I</i></button>
+          <button class="key" data-cmd="underline"><u>U</u></button>
+          <div class="divider"></div>
+          <button class="key" data-cmd="formatBlock" data-val="H1">Heading</button>
+          <button class="key" data-cmd="formatBlock" data-val="H2">Subheading</button>
+          <button class="key" data-cmd="formatBlock" data-val="P">Body</button>
+          <div class="divider"></div>
+          <button class="key" data-cmd="insertUnorderedList">• List</button>
+          <button class="key accent" data-cmd="removeFormat">Clear</button>
+          <div class="spacer"></div>
+          <button class="new-btn" data-reset="pdf">Start over</button>
+          <button class="btn" id="pdf-downloadPdf">Download as PDF</button>
+        </div>
+        <div class="doc-area"><div class="sheet" id="pdf-sheet" contenteditable="true" spellcheck="true"></div></div>
+        <div class="status" id="pdf-status">Ready.</div>
+      </div>
+    </div>
+
+    <!-- WORD PANEL -->
+    <div class="panel" id="panel-word">
+      <div class="drop-wrap" id="word-dropWrap">
+        <div class="dropzone" id="word-dropzone">
+          <div class="icon">📝</div>
+          <h2>Drop a Word (.docx) file here, or click to choose one</h2>
+          <p>Edit it, then save as Word or convert to PDF</p>
+        </div>
+        <input type="file" id="word-fileInput" accept=".docx">
+      </div>
+      <div class="editor-wrap" id="word-editorWrap">
+        <div class="toolbar">
+          <button class="key" data-cmd="bold"><b>B</b></button>
+          <button class="key" data-cmd="italic"><i>I</i></button>
+          <button class="key" data-cmd="underline"><u>U</u></button>
+          <div class="divider"></div>
+          <button class="key" data-cmd="formatBlock" data-val="H1">Heading</button>
+          <button class="key" data-cmd="formatBlock" data-val="H2">Subheading</button>
+          <button class="key" data-cmd="formatBlock" data-val="P">Body</button>
+          <div class="divider"></div>
+          <button class="key" data-cmd="insertUnorderedList">• List</button>
+          <button class="key accent" data-cmd="removeFormat">Clear</button>
+          <div class="spacer"></div>
+          <button class="new-btn" data-reset="word">Start over</button>
+          <button class="btn secondary" id="word-downloadPdf">Convert to PDF</button>
+          <button class="btn" id="word-downloadWord">Download as Word</button>
+        </div>
+        <div class="doc-area"><div class="sheet" id="word-sheet" contenteditable="true" spellcheck="true"></div></div>
+        <div class="status" id="word-status">Ready.</div>
+      </div>
+    </div>
+
+    <!-- EXCEL PANEL -->
+    <div class="panel" id="panel-excel">
+      <div class="drop-wrap" id="excel-dropWrap">
+        <div class="dropzone" id="excel-dropzone">
+          <div class="icon">📊</div>
+          <h2>Drop an Excel (.xlsx/.csv) file here, or click to choose one</h2>
+          <p>Edit cells directly, then export back to Excel</p>
+        </div>
+        <input type="file" id="excel-fileInput" accept=".xlsx,.xls,.csv">
+      </div>
+      <div class="editor-wrap" id="excel-editorWrap" style="flex-direction:column;">
+        <div class="toolbar">
+          <button class="key" id="excel-addRow">+ Row</button>
+          <button class="key" id="excel-addCol">+ Column</button>
+          <div class="spacer"></div>
+          <button class="new-btn" data-reset="excel">Start over</button>
+          <button class="btn" id="excel-download">Download as Excel</button>
+        </div>
+        <div class="table-area"><table class="grid" id="excel-table"></table></div>
+        <div class="status" id="excel-status">Ready.</div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';
+const { jsPDF } = window.jspdf;
+const fileLabel = document.getElementById('fileLabel');
+
+/* ----------------------------------------------------------------
+   Tabs
+   Just three buttons that show/hide the matching panel below.
+   Each format (PDF / Word / Excel) has its own self-contained
+   panel, so switching tabs doesn't touch whatever you're editing
+   in the others.
+------------------------------------------------------------------- */
+document.querySelectorAll('.tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('show'));
+    tab.classList.add('active');
+    document.getElementById('panel-' + tab.dataset.tab).classList.add('show');
+  });
+});
+
+/* ----------------------------------------------------------------
+   Shared helpers
+   All three tabs need the same "click or drag a file in" behavior,
+   so this one function wires up whichever dropzone you point it at.
+------------------------------------------------------------------- */
+function setupDropzone(prefix, accept, onFile){
+  const dz = document.getElementById(prefix + '-dropzone');
+  const input = document.getElementById(prefix + '-fileInput');
+  dz.addEventListener('click', () => input.click());
+  dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('dragover'); });
+  dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+  dz.addEventListener('drop', e => {
+    e.preventDefault(); dz.classList.remove('dragover');
+    if (e.dataTransfer.files.length) onFile(e.dataTransfer.files[0]);
+  });
+  input.addEventListener('change', e => { if (e.target.files.length) onFile(e.target.files[0]); });
+}
+
+document.querySelectorAll('[data-reset]').forEach(btn => {
+  btn.addEventListener('click', () => resetPanel(btn.dataset.reset));
+});
+
+function resetPanel(prefix){
+  document.getElementById(prefix + '-editorWrap').classList.remove('show');
+  document.getElementById(prefix + '-dropWrap').style.display = 'flex';
+  document.getElementById(prefix + '-fileInput').value = '';
+  if (prefix === 'pdf'){
+    document.getElementById('pdf-pages').classList.remove('show');
+    document.getElementById('pdf-pages').innerHTML = '';
+    document.getElementById('pdf-sheet').innerHTML = '';
+  }
+  if (prefix === 'word'){ document.getElementById('word-sheet').innerHTML = ''; }
+  if (prefix === 'excel'){ document.getElementById('excel-table').innerHTML = ''; excelData = []; }
+  fileLabel.textContent = 'no document loaded';
+}
+
+/* toolbar rich-text commands (shared pattern for pdf + word) */
+function wireToolbar(sheetId, toolbarSelector){
+  document.querySelectorAll(toolbarSelector + ' .key').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const sheet = document.getElementById(sheetId);
+      sheet.focus();
+      document.execCommand(btn.dataset.cmd, false, btn.dataset.val || null);
+    });
+  });
+}
+
+/* ==================================================================
+   PDF TAB
+   Read the PDF with pdf.js, pull the text out page by page, and
+   drop it into an editable div. We group text fragments into lines
+   by comparing their vertical position — pdf.js gives us individual
+   words/characters with coordinates, not ready-made paragraphs.
+=================================================================== */
+setupDropzone('pdf', 'application/pdf', handlePdfFile);
+wireToolbar('pdf-sheet', '#panel-pdf .toolbar');
+
+async function handlePdfFile(file){
+  if (file.type !== 'application/pdf'){ alert('Please choose a PDF file.'); return; }
+  document.getElementById('pdf-dropWrap').style.display = 'none';
+  document.getElementById('pdf-editorWrap').classList.add('show');
+  document.getElementById('pdf-pages').classList.add('show');
+  fileLabel.textContent = file.name;
+  const status = document.getElementById('pdf-status');
+  status.textContent = 'Reading PDF…'; status.classList.add('working');
+
+  const buf = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+  const pagesPanel = document.getElementById('pdf-pages');
+  const sheet = document.getElementById('pdf-sheet');
+  pagesPanel.innerHTML = ''; sheet.innerHTML = '';
+
+  for (let i = 1; i <= pdf.numPages; i++){
+    status.textContent = `Extracting page ${i} of ${pdf.numPages}…`;
+    const page = await pdf.getPage(i);
+    const content = await page.getTextContent();
+    let lines = [], currentLine = [], lastY = null;
+    content.items.forEach(item => {
+      const y = item.transform[5];
+      if (lastY !== null && Math.abs(y - lastY) > 4){ lines.push(currentLine.join(' ')); currentLine = []; }
+      currentLine.push(item.str); lastY = y;
+    });
+    if (currentLine.length) lines.push(currentLine.join(' '));
+    const pageText = lines.join(' ').replace(/\s+/g,' ').trim();
+
+    const marker = document.createElement('div');
+    marker.className = 'page-marker'; marker.textContent = `Page ${i}`;
+    sheet.appendChild(marker);
+
+    const paras = pageText.length ? pageText.split(/(?<=[.?!])\s{2,}|\n+/).filter(p => p.trim().length) : ['(no extractable text on this page)'];
+    paras.forEach(p => { const el = document.createElement('p'); el.textContent = p.trim(); sheet.appendChild(el); });
+
+    const thumb = document.createElement('div');
+    thumb.className = 'page-thumb'; thumb.dataset.page = i;
+    thumb.innerHTML = `<div class="num">Page ${i}</div><div class="snippet">${(pageText || 'No text found').slice(0,90)}</div>`;
+    thumb.addEventListener('click', () => {
+      marker.scrollIntoView({ behavior:'smooth', block:'start' });
+      document.querySelectorAll('#pdf-pages .page-thumb').forEach(t => t.classList.remove('active'));
+      thumb.classList.add('active');
+    });
+    pagesPanel.appendChild(thumb);
+  }
+  status.textContent = `Done — ${pdf.numPages} page(s) extracted. Click into the document to edit.`;
+  status.classList.remove('working');
+  if (pagesPanel.firstChild) pagesPanel.firstChild.classList.add('active');
+}
+
+document.getElementById('pdf-downloadPdf').addEventListener('click', () => {
+  exportSheetAsPdf(document.getElementById('pdf-sheet'), fileNameBase());
+});
+
+/* ==================================================================
+   WORD TAB
+   mammoth.js does the heavy lifting here — it turns a .docx file
+   straight into HTML, which we can drop into a contenteditable div.
+   From there you can save back to Word (.doc) or render it as a PDF.
+=================================================================== */
+setupDropzone('word', '.docx', handleWordFile);
+wireToolbar('word-sheet', '#panel-word .toolbar');
+
+async function handleWordFile(file){
+  if (!file.name.toLowerCase().endsWith('.docx')){ alert('Please choose a .docx file.'); return; }
+  document.getElementById('word-dropWrap').style.display = 'none';
+  document.getElementById('word-editorWrap').classList.add('show');
+  fileLabel.textContent = file.name;
+  const status = document.getElementById('word-status');
+  status.textContent = 'Reading document…'; status.classList.add('working');
+
+  const buf = await file.arrayBuffer();
+  const result = await mammoth.convertToHtml({ arrayBuffer: buf });
+  document.getElementById('word-sheet').innerHTML = result.value || '<p>(empty document)</p>';
+  status.textContent = 'Done. Click into the document to edit.';
+  status.classList.remove('working');
+}
+
+document.getElementById('word-downloadWord').addEventListener('click', () => {
+  const sheet = document.getElementById('word-sheet');
+  const name = fileNameBase();
+  const htmlContent = `
+    <html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word' xmlns='http://www.w3.org/TR/REC-html40'>
+    <head><meta charset='utf-8'>
+    <style>body{font-family:'Georgia',serif;font-size:12pt;line-height:1.5;} h1{font-size:20pt;} h2{font-size:15pt;}</style>
+    </head><body>${sheet.innerHTML}</body></html>`;
+  const blob = new Blob(['\ufeff', htmlContent], { type: 'application/msword' });
+  triggerDownload(blob, `${name}.doc`);
+});
+
+document.getElementById('word-downloadPdf').addEventListener('click', () => {
+  exportSheetAsPdf(document.getElementById('word-sheet'), fileNameBase());
+});
+
+/* ------------------------------------------------------------------
+   Turning edited content into a PDF
+   Both the PDF and Word tabs use this: jsPDF's .html() method takes
+   a snapshot of the div (via html2canvas) and lays it out on A4
+   pages. It's a visual re-creation of the edited content rather
+   than a true edit of the original file's internal structure.
+--------------------------------------------------------------------- */
+function exportSheetAsPdf(sheetEl, name){
+  const statusEl = sheetEl.closest('.editor-wrap').querySelector('.status');
+  if (statusEl){ statusEl.textContent = 'Rendering PDF…'; statusEl.classList.add('working'); }
+  const doc = new jsPDF({ unit: 'pt', format: 'a4' });
+  doc.html(sheetEl, {
+    x: 20, y: 20,
+    width: 555,
+    windowWidth: sheetEl.scrollWidth || 700,
+    html2canvas: { scale: 0.75 },
+    callback: (pdf) => {
+      pdf.save(`${name}.pdf`);
+      if (statusEl){ statusEl.textContent = 'PDF downloaded.'; statusEl.classList.remove('working'); }
+    }
+  });
+}
+
+function fileNameBase(){
+  return (fileLabel.textContent || 'document').replace(/\.(pdf|docx|xlsx|xls|csv)$/i,'').trim() || 'document';
+}
+function triggerDownload(blob, filename){
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  document.body.appendChild(link); link.click(); document.body.removeChild(link);
+}
+
+/* ==================================================================
+   EXCEL TAB
+   SheetJS reads the workbook and we keep the data as a simple 2D
+   array (rows of cells) in `excelData` — that array is the single
+   source of truth. The table on screen is just a rendering of it,
+   and edits to any cell write straight back into the array so the
+   two never drift apart.
+=================================================================== */
+let excelData = []; // rows -> array of cell values, e.g. [['Name','Age'], ['Sam','30']]
+setupDropzone('excel', '.xlsx,.xls,.csv', handleExcelFile);
+
+async function handleExcelFile(file){
+  document.getElementById('excel-dropWrap').style.display = 'none';
+  document.getElementById('excel-editorWrap').classList.add('show');
+  fileLabel.textContent = file.name;
+  const status = document.getElementById('excel-status');
+  status.textContent = 'Reading spreadsheet…'; status.classList.add('working');
+
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, { type: 'array' });
+  const firstSheetName = wb.SheetNames[0];
+  const ws = wb.Sheets[firstSheetName];
+  excelData = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+  if (!excelData.length) excelData = [['','',''],['','','']];
+  renderExcelTable();
+  status.textContent = `Loaded sheet "${firstSheetName}". Click any cell to edit.`;
+  status.classList.remove('working');
+}
+
+function renderExcelTable(){
+  const table = document.getElementById('excel-table');
+  table.innerHTML = '';
+  const maxCols = Math.max(...excelData.map(r => r.length), 1);
+  excelData.forEach((row, rIdx) => {
+    const tr = document.createElement('tr');
+    for (let c = 0; c < maxCols; c++){
+      const cell = document.createElement(rIdx === 0 ? 'th' : 'td');
+      cell.contentEditable = 'true';
+      cell.textContent = row[c] !== undefined ? row[c] : '';
+      cell.addEventListener('input', () => {
+        excelData[rIdx][c] = cell.textContent;
+      });
+      tr.appendChild(cell);
+    }
+    table.appendChild(tr);
+  });
+}
+
+document.getElementById('excel-addRow').addEventListener('click', () => {
+  const cols = Math.max(...excelData.map(r => r.length), 1);
+  excelData.push(new Array(cols).fill(''));
+  renderExcelTable();
+});
+document.getElementById('excel-addCol').addEventListener('click', () => {
+  excelData.forEach(row => row.push(''));
+  renderExcelTable();
+});
+document.getElementById('excel-download').addEventListener('click', () => {
+  const ws = XLSX.utils.aoa_to_sheet(excelData);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
+  XLSX.writeFile(wb, `${fileNameBase()}.xlsx`);
+});
+</script>
+</body>
+</html>
